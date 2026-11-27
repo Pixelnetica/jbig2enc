@@ -1,5 +1,4 @@
 autom4te*
-test*
 *.o
 *.a
 *.lo
@@ -14,12 +13,16 @@ Release*
 *.ncb
 *.user
 *.patch
+*.pdf
 *.png
 *.jpg
 *.jb2
+*.sym
 *.tiff
 *.tif
 *.exe
+*.[0-9]{0,4}
+*.[0-9][0-9][0-9][0-9]
 .hg*
 *m4*
 config.*
@@ -28,6 +31,11 @@ install-sh
 *.in
 missing
 ltmain.sh
+ar-lib
+compile
+.vscode/*
+local/*
+build*
 
 # OSX files
 .DS_Store

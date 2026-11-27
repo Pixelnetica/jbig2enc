@@ -19,7 +19,7 @@
 #define THIRD_PARTY_JBIG2ENC_JBIG2SEGMENTS_H__
 
 #include <vector>
-#ifdef WIN32
+#if defined(_WIN32)
 #include <winsock2.h>
 #else
 #include <netinet/in.h>
@@ -28,12 +28,12 @@
 // -----------------------------------------------------------------------------
 // See comments in jbig2structs.h about the bit packing in this structure.
 // -----------------------------------------------------------------------------
-#if defined(WIN32)
+#if defined(_WIN32)
 #pragma pack(1)
 #endif
 struct jbig2_segment {
   u32 number;
-#if not defined(_BIG_ENDIAN) || (_BYTE_ORDER == _LITTLE_ENDIAN)
+#if !defined(__BIG_ENDIAN__) && (!defined(_BIG_ENDIAN) || _BYTE_ORDER == _LITTLE_ENDIAN)
   unsigned char type : 6;
   unsigned char page_assoc_size : 1;
   unsigned char deferred_non_retain : 1;
@@ -43,15 +43,15 @@ struct jbig2_segment {
   unsigned char type : 6;
 #endif
 
-#if not defined(_BIG_ENDIAN) || (_BYTE_ORDER == _LITTLE_ENDIAN)
-    unsigned char retain_bits : 5;
+#if !defined(__BIG_ENDIAN__) && (!defined(_BIG_ENDIAN) || _BYTE_ORDER == _LITTLE_ENDIAN)
+  unsigned char retain_bits : 5;
   unsigned char segment_count : 3;
 #else
   unsigned char segment_count : 3;
   unsigned char retain_bits : 5;
 #endif
 }
-#if defined(WIN32)
+#if defined(_WIN32)
 ;
 #pragma pack()
 #else

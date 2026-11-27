@@ -16,6 +16,8 @@
 // limitations under the License.
 
 #include <vector>
+#include <sstream>
+#include <iomanip>
 
 #include <sys/types.h>
 #include <stdio.h>
@@ -35,11 +37,22 @@
 
 #include "jbig2enc.h"
 
-#if defined(WIN32)
+#if defined(_WIN32)
 #define WINBINARY O_BINARY
 #else
 #define WINBINARY 0
 #endif
+
+#define JBIG2_THRESHOLD_MIN 0.4f
+#define JBIG2_THRESHOLD_MAX 0.97f
+#define JBIG2_THRESHOLD_DEF 0.92f
+#define JBIG2_WEIGHT_MIN 0.1f
+#define JBIG2_WEIGHT_MAX 0.9f
+#define JBIG2_WEIGHT_DEF 0.5f
+#define BW_THRESHOLD_MIN 0
+#define BW_THRESHOLD_MAX 255
+#define BW_LOCAL_THRESHOLD_DEF 200
+#define BW_GLOBAL_THRESHOLD_DEF 128
 
 static void
 usage(const char *argv0) {
@@ -49,8 +62,11 @@ usage(const char *argv0) {
   fprintf(stderr, "  -d --duplicate-line-removal: use TPGD in generic region coder\n");
   fprintf(stderr, "  -p --pdf: produce PDF ready data\n");
   fprintf(stderr, "  -s --symbol-mode: use text region, not generic coder\n");
-  fprintf(stderr, "  -t <threshold>: set classification threshold for symbol coder (def: 0.85)\n");
-  fprintf(stderr, "  -T <bw threshold>: set 1 bpp threshold (def: 188)\n");
+  fprintf(stderr, "  -t <threshold>: set classification threshold for symbol coder (def: %0.2f)\n", JBIG2_THRESHOLD_DEF);
+  fprintf(stderr, "  -w <weight>: set classification weight for symbol coder (def: %0.2f)\n", JBIG2_WEIGHT_DEF);
+  fprintf(stderr, "  -T <bw threshold>: set 1 bpp threshold (def: %d)\n", BW_LOCAL_THRESHOLD_DEF);
+  fprintf(stderr, "  -G --global: use global BW threshold on 8 bpp images;\n"
+                  "               the default is to use local (adaptive) thresholding\n");
   fprintf(stderr, "  -r --refine: use refinement (requires -s: lossless)\n");
   fprintf(stderr, "  -O <outfile>: dump thresholded image as PNG\n");
   fprintf(stderr, "  -2: upsample 2x before thresholding\n");
@@ -58,13 +74,22 @@ usage(const char *argv0) {
   fprintf(stderr, "  -S: remove images from mixed input and save separately\n");
   fprintf(stderr, "  -j --jpeg-output: write images from mixed input as JPEG\n");
   fprintf(stderr, "  -a --auto-thresh: use automatic thresholding in symbol encoder\n");
+  fprintf(stderr, "  -D --dpi: force dpi\n");
   fprintf(stderr, "  --no-hash: disables use of hash function for automatic thresholding\n");
+  fprintf(stderr, "  --emit-json <file>: in symbol mode, write glyph provenance (classes, placements) as JSON\n");
   fprintf(stderr, "  -V --version: version info\n");
   fprintf(stderr, "  -v: be verbose\n");
 }
 
 static bool verbose = false;
 
+static bool
+require_arg(int argc, char **argv, int i) {
+  if (i + 1 < argc) return true;
+  fprintf(stderr, "Missing argument for %s\n", argv[i]);
+  usage(argv[0]);
+  return false;
+}
 
 static void
 pixInfo(PIX *pix, const char *msg) {
@@ -77,26 +102,15 @@ pixInfo(PIX *pix, const char *msg) {
           pix->w, pix->h, pix->d, pix->xres, pix->yres, pix->refcount);
 }
 
-#ifdef WIN32
-// -----------------------------------------------------------------------------
-// Windows, sadly, lacks asprintf
-// -----------------------------------------------------------------------------
-#include <stdarg.h>
-int
-asprintf(char **strp, const char *fmt, ...) {
-    va_list va;
-    va_start(va, fmt);
-
-    const int required = vsnprintf(NULL, 0, fmt, va);
-    char *const buffer = (char *) malloc(required + 1);
-    const int ret = vsnprintf(buffer, required + 1, fmt, va);
-    *strp = buffer;
-
-    va_end(va);
-
-    return ret;
+static std::string
+page_filename(const char *basename, int pageno, const char *extension = nullptr) {
+  std::ostringstream filename;
+  filename << basename << '.' << std::setw(4) << std::setfill('0') << pageno;
+  if (extension != nullptr) {
+    filename << '.' << extension;
+  }
+  return filename.str();
 }
-#endif
 
 // -----------------------------------------------------------------------------
 // Morphological operations for segmenting an image into text regions
@@ -108,54 +122,45 @@ static const char *segment_dilation_sequence = "d3.3";
 // -----------------------------------------------------------------------------
 // Takes two pix as input, generated from the same original image:
 //   1. pixb   - a binary thresholded image
-//   2. piximg - a full color or grayscale image
+//   2. piximg - a color or grayscale image
 // and segments them by finding the areas that contain color or grayscale
-// graphics, removing those areas from the binary image, and doing the
-// opposite for the full color/grayscale image.  The upshot is that after
-// this routine has been run, the binary image contains only text and the
-// full color image contains only the graphics.
-//
-// Both input images are modified by this procedure.  If no text is found,
-// pixb is set to NULL.  If no graphics is found, piximg is set to NULL.
+// graphics.  These graphics regions are removed from the input binary
+// image, and they are retained in the returned color-or-grayscale image.
+// The upshot is that after this routine has been run:
+//  (a) the input binary image contains only text, and is NULL if there
+//      is no text, and
+//  (b) the returned color-or-grayscale image contains only the graphics,
+//      and is NULL if there is no graphics.
+// The input color-or-grayscale image is not affected.
 //
 // Thanks to Dan Bloomberg for this
 // -----------------------------------------------------------------------------
 
 static PIX*
-segment_image(PIX *pixb, PIX *piximg) {
-  // Make seed and mask, and fill seed into mask
+segment_image(PIX **ppixb, PIX *piximg) {
+  PIX *pixb = *ppixb;
+  // Make a mask over the non-text (graphics) part of the input 1 bpp image
+  // Do this by making a seed and mask, and filling the seed into the mask
   PIX *pixmask4 = pixMorphSequence(pixb, (char *) segment_mask_sequence, 0);
   PIX *pixseed4 = pixMorphSequence(pixb, (char *) segment_seed_sequence, 0);
   PIX *pixsf4 = pixSeedfillBinary(NULL, pixseed4, pixmask4, 8);
   PIX *pixd4 = pixMorphSequence(pixsf4, (char *) segment_dilation_sequence, 0);
-
-  // we want to force the binary mask to be the same size as the
-  // input color image, so we have to do it this way...
-  // is there a better way?
-  // PIX *pixd = pixExpandBinary(pixd4, 4);
-  PIX *pixd;
-#ifdef HAVE_EXPANDBINARYPOWER2LOW
-    pixd = pixCreate(piximg->w, piximg->h, 1);
-    pixCopyResolution(pixd, piximg);
-    expandBinaryPower2Low(pixd->data, pixd->w, pixd->h, pixd->wpl,
-                        pixd4->data, pixd4->w, pixd4->h, pixd4->wpl, 4);
-#else
-    pixd = pixExpandBinaryPower2(pixd4, 4);
-#endif
-  if (verbose) pixInfo(pixd, "mask image: ");
-
+  PIX *pixd = pixExpandBinaryPower2(pixd4, 4);
   pixDestroy(&pixd4);
   pixDestroy(&pixsf4);
   pixDestroy(&pixseed4);
   pixDestroy(&pixmask4);
+  if (verbose) pixInfo(pixd, "mask image: ");
 
+  // Remove pixels over the graphics part from the text mask.  This
+  // side-effects the input binary mask.
   pixSubtract(pixb, pixb, pixd);
 
-  // now see what we got from the segmentation
+  // Set up table to count pixels in the text and graphics masks
   static l_int32 *tab = NULL;
   if (tab == NULL) tab = makePixelSumTab8();
 
-  // if no image portion was found, set the image pointer to NULL and return
+  // If no graphics portion is found, destroy the graphics mask and return NULL
   l_int32  pcount;
   pixCountPixels(pixd, &pcount, tab);
   if (verbose) fprintf(stderr, "pixel count of graphics image: %u\n", pcount);
@@ -164,11 +169,12 @@ segment_image(PIX *pixb, PIX *piximg) {
     return NULL;
   }
 
-  // if no text portion found, set the binary pointer to NULL
+  // If no text portion is found, destroy the input binary image.
   pixCountPixels(pixb, &pcount, tab);
   if (verbose) fprintf(stderr, "pixel count of binary image: %u\n", pcount);
   if (pcount < 100) {
-    pixDestroy(&pixb);
+    pixDestroy(ppixb);  // destroy & set caller handle to NULL
+    pixb = NULL;  // needed later in this function for pixInfo()
   }
 
   PIX *piximg1;
@@ -209,21 +215,25 @@ int
 main(int argc, char **argv) {
   bool duplicate_line_removal = false;
   bool pdfmode = false;
-  float threshold = 0.85;
-  int bw_threshold = 188;
+  bool globalmode = false;
+  int bw_threshold = BW_LOCAL_THRESHOLD_DEF;
+  float threshold = JBIG2_THRESHOLD_DEF;
+  float weight = JBIG2_WEIGHT_DEF;
   bool symbol_mode = false;
   bool refine = false;
+  const char *emit_json = NULL;
   bool up2 = false, up4 = false;
-  const char *output_threshold = NULL;
+  const char *output_threshold_image = NULL;
   const char *basename = "output";
   l_int32 img_fmt = IFF_PNG;
   const char *img_ext = "png";
   bool segment = false;
   bool auto_thresh = false;
   bool hash = true;
+  int dpi = 0;
   int i;
 
-  #ifdef WIN32
+  #if defined(_WIN32)
     int result = _setmode(_fileno(stdout), _O_BINARY);
     if (result == -1)
       fprintf(stderr, "Cannot set mode to binary for stdout\n");
@@ -240,11 +250,21 @@ main(int argc, char **argv) {
     if (strcmp(argv[i], "-V") == 0 ||
         strcmp(argv[i], "--version") == 0) {
       fprintf(stderr, "jbig2enc %s\n", getVersion());
+
+      char *versionStrP;
+      versionStrP = getLeptonicaVersion();
+      fprintf(stderr, " %s\n", versionStrP);
+      lept_free(versionStrP);
+
+      versionStrP = getImagelibVersions();
+      fprintf(stderr, "  %s\n", versionStrP);
+      lept_free(versionStrP);
       return 0;
     }
 
     if (strcmp(argv[i], "-b") == 0 ||
         strcmp(argv[i], "--basename") == 0) {
+      if (!require_arg(argc, argv, i)) return 1;
       basename = argv[i+1];
       i++;
       continue;
@@ -268,6 +288,13 @@ main(int argc, char **argv) {
       continue;
     }
 
+    if (strcmp(argv[i], "--emit-json") == 0) {
+      if (!require_arg(argc, argv, i)) return 1;
+      emit_json = argv[i+1];
+      i++;
+      continue;
+    }
+
     if (strcmp(argv[i], "-r") == 0 ||
         strcmp(argv[i], "--refine") == 0) {
       fprintf(stderr, "Refinement broke in recent releases since it's "
@@ -288,7 +315,8 @@ main(int argc, char **argv) {
     }
 
     if (strcmp(argv[i], "-O") == 0) {
-      output_threshold = argv[i+1];
+      if (!require_arg(argc, argv, i)) return 1;
+      output_threshold_image = argv[i+1];
       i++;
       continue;
     }
@@ -306,6 +334,7 @@ main(int argc, char **argv) {
     }
 
     if (strcmp(argv[i], "-t") == 0) {
+      if (!require_arg(argc, argv, i)) return 1;
       char *endptr;
       threshold = strtod(argv[i+1], &endptr);
       if (*endptr) {
@@ -314,16 +343,49 @@ main(int argc, char **argv) {
         return 1;
       }
 
-      if (threshold > 0.9 || threshold < 0.4) {
+      if ((threshold < JBIG2_THRESHOLD_MIN) ||
+          (threshold > JBIG2_THRESHOLD_MAX)) {
         fprintf(stderr, "Invalid value for threshold\n");
-        fprintf(stderr, "(must be between 0.4 and 0.9)\n");
+        fprintf(stderr, "(must be between %0.2f and %0.2f)\n",
+                JBIG2_THRESHOLD_MIN, JBIG2_THRESHOLD_MAX);
+        return 10;
+      }
+      i++;
+      continue;
+     }
+
+    if (strcmp(argv[i], "-w") == 0) {
+      if (!require_arg(argc, argv, i)) return 1;
+      char *endptr;
+      weight = strtod(argv[i+1], &endptr);
+      if (*endptr) {
+        fprintf(stderr, "Cannot parse float value: %s\n", argv[i+1]);
+        usage(argv[0]);
+        return 1;
+      }
+
+      if ((weight < JBIG2_WEIGHT_MIN) || (weight > JBIG2_WEIGHT_MAX)) {
+        fprintf(stderr, "Invalid value for weight\n");
+        fprintf(stderr, "(must be between %0.2f and %0.2f)\n",
+                JBIG2_WEIGHT_MIN, JBIG2_WEIGHT_MAX);
         return 10;
       }
       i++;
       continue;
     }
 
+    // Local BW thresholding is the default.  However, if global
+    // BW thresholding is requested, use its default threshold.
+    if (strcmp(argv[i], "-G") == 0 ||
+        strcmp(argv[i], "--global") == 0) {
+      globalmode = true;
+      bw_threshold = BW_GLOBAL_THRESHOLD_DEF;
+      continue;
+    }
+
+    // If a BW threshold value is requested, overwrite the default value.
     if (strcmp(argv[i], "-T") == 0) {
+      if (!require_arg(argc, argv, i)) return 1;
       char *endptr;
       bw_threshold = strtol(argv[i+1], &endptr, 10);
       if (*endptr) {
@@ -331,8 +393,9 @@ main(int argc, char **argv) {
         usage(argv[0]);
         return 1;
       }
-      if (bw_threshold < 0 || bw_threshold > 255) {
-        fprintf(stderr, "Invalid bw threshold: (0..255)\n");
+      if (bw_threshold < BW_THRESHOLD_MIN || bw_threshold > BW_THRESHOLD_MAX) {
+        fprintf(stderr, "Invalid bw threshold: (%d..%d)\n",
+                BW_THRESHOLD_MIN, BW_THRESHOLD_MAX);
         return 11;
       }
       i++;
@@ -356,6 +419,25 @@ main(int argc, char **argv) {
       continue;
     }
 
+    if (strcmp(argv[i], "-D") == 0 ||
+        strcmp(argv[i], "--dpi") == 0) {
+      if (!require_arg(argc, argv, i)) return 1;
+      char *endptr;
+      long t_dpi = strtol(argv[i+1], &endptr, 10);
+      if (*endptr) {
+    fprintf(stderr, "Cannot parse int value: %s\n", argv[i+1]);
+    usage(argv[0]);
+    return 1;
+      }
+      if (t_dpi <= 0 || t_dpi > 9600) {
+        fprintf(stderr, "Invalid dpi: (1..9600)\n");
+        return 12;
+      }
+      dpi = (int)t_dpi;
+      i++;
+      continue;
+    }
+
     break;
   }
 
@@ -371,12 +453,19 @@ main(int argc, char **argv) {
     return 5;
   }
 
+  if (emit_json && !symbol_mode) {
+    fprintf(stderr, "--emit-json only makes sense in symbol mode!\n");
+    fprintf(stderr, "(if you have --emit-json, you must have -s)\n");
+    return 5;
+  }
+
   if (up2 && up4) {
     fprintf(stderr, "Can't have both -2 and -4!\n");
     return 6;
   }
 
-  struct jbig2ctx *ctx = jbig2_init(threshold, 0.5, 0, 0, !pdfmode, refine ? 10 : -1);
+  struct jbig2ctx *ctx = jbig2_init(threshold, weight, 0, 0,
+                         !pdfmode, refine ? 10 : -1);
   int pageno = -1;
 
   int numsubimages=0, subimage=0, num_pages = 0;
@@ -406,10 +495,16 @@ main(int argc, char **argv) {
     }
 
     if (!source) return 3;
+
+    if (dpi != 0) {
+      source->xres = dpi;
+      source->yres = dpi;
+    }
+
     if (verbose)
       pixInfo(source, "source image:");
 
-    PIX *pixl, *gray, *pixt;
+    PIX *pixl, *gray, *adapt, *pixt;
     if ((pixl = pixRemoveColormap(source, REMOVE_CMAP_BASED_ON_SRC)) == NULL) {
       fprintf(stderr, "Failed to remove colormap from %s\n", argv[i]);
       return 1;
@@ -427,41 +522,49 @@ main(int argc, char **argv) {
         fprintf(stderr, "Unsupported input image depth: %d\n", pixl->d);
         return 1;
       }
-      if (up2) {
-        pixt = pixScaleGray2xLIThresh(gray, bw_threshold);
-      } else if (up4) {
-        pixt = pixScaleGray4xLIThresh(gray, bw_threshold);
+      if (!globalmode) {
+        adapt = pixCleanBackgroundToWhite(gray, NULL, NULL, 1.0, 90, 190);
       } else {
-        pixt = pixThresholdToBinary(gray, bw_threshold);
+        adapt = pixClone(gray);
       }
       pixDestroy(&gray);
+      if (up2) {
+        pixt = pixScaleGray2xLIThresh(adapt, bw_threshold);
+      } else if (up4) {
+        pixt = pixScaleGray4xLIThresh(adapt, bw_threshold);
+      } else {
+        pixt = pixThresholdToBinary(adapt, bw_threshold);
+      }
+      pixDestroy(&adapt);
     } else {
       pixt = pixClone(pixl);
     }
     if (!pixt) {
       fprintf(stderr, "Failed to convert input image to binary\n");
+      pixDestroy(&pixl);  // only alive here when segment==true && d>1
       return 1;
     }
     if (verbose)
       pixInfo(pixt, "thresholded image:");
 
-    if (output_threshold) {
-      pixWrite(output_threshold, pixt, IFF_PNG);
+    if (output_threshold_image) {
+      pixWrite(output_threshold_image, pixt, IFF_PNG);
     }
 
     if (segment && pixl->d > 1) {
-      PIX *graphics = segment_image(pixt, pixl);
+      // If no text is found, pixt is destroyed
+      PIX *graphics = segment_image(&pixt, pixl);
+      pixDestroy(&pixl);  // if pixt == NULL, the loop exits at 'continue'
       if (graphics) {
         if (verbose)
           pixInfo(graphics, "graphics image:");
-        char *filename;
-        asprintf(&filename, "%s.%04d.%s", basename, pageno, img_ext);
-        pixWrite(filename, graphics, img_fmt);
-        free(filename);
+        const std::string filename = page_filename(basename, pageno, img_ext);
+        pixWrite(filename.c_str(), graphics, img_fmt);
+        pixDestroy(&graphics);
       } else if (verbose) {
         fprintf(stderr, "%s: no graphics found in input image\n", argv[i]);
       }
-      if (! pixt) {
+      if (pixt == NULL) {
         fprintf(stderr, "%s: no text portion found in input image\n", argv[i]);
         i++;
         continue;
@@ -476,6 +579,9 @@ main(int argc, char **argv) {
       ret = jbig2_encode_generic(pixt, !pdfmode, 0, 0, duplicate_line_removal,
                                  &length);
       write(1, ret, length);
+      free(ret);
+      pixDestroy(&pixt);
+      jbig2_destroy(ctx);
       return 0;
     }
 
@@ -499,10 +605,8 @@ main(int argc, char **argv) {
   int length;
   ret = jbig2_pages_complete(ctx, &length);
   if (pdfmode) {
-    char *filename;
-    asprintf(&filename, "%s.sym", basename);
-    const int fd = open(filename, O_WRONLY | O_TRUNC | O_CREAT | WINBINARY, 0600);
-    free(filename);
+    std::string filename = std::string(basename) + ".sym";
+    const int fd = open(filename.c_str(), O_WRONLY | O_TRUNC | O_CREAT | WINBINARY, 0600);
     if (fd < 0) abort();
     write(fd, ret, length);
     close(fd);
@@ -514,10 +618,8 @@ main(int argc, char **argv) {
   for (int i = 0; i < num_pages; ++i) {
     ret = jbig2_produce_page(ctx, i, -1, -1, &length);
     if (pdfmode) {
-      char *filename;
-      asprintf(&filename, "%s.%04d", basename, i);
-      const int fd = open(filename, O_WRONLY | O_CREAT | O_TRUNC | WINBINARY, 0600);
-      free(filename);
+      const std::string filename = page_filename(basename, i);
+      const int fd = open(filename.c_str(), O_WRONLY | O_CREAT | O_TRUNC | WINBINARY, 0600);
       if (fd < 0) abort();
       write(fd, ret, length);
       close(fd);
@@ -527,6 +629,39 @@ main(int argc, char **argv) {
     free(ret);
   }
 
-  jbig2_destroy(ctx);
-}
+  // Emitted after the page loop so per-page resolution overrides (library
+  // callers only; the CLI always passes -1) are reflected.
+  if (emit_json) {
+    ret = jbig2enc_emit_json(ctx, &length);
+    if (ret == NULL) {
+      fprintf(stderr, "Failed to serialize \"%s\"\n", emit_json);
+      jbig2_destroy(ctx);
+      return 1;
+    }
+    const int fd = open(emit_json, O_WRONLY | O_TRUNC | O_CREAT | WINBINARY, 0600);
+    if (fd < 0) {
+      fprintf(stderr, "Unable to open \"%s\"\n", emit_json);
+      free(ret);
+      jbig2_destroy(ctx);
+      return 1;
+    }
+    int written = 0;
+    while (written < length) {
+      const int n = (int) write(fd, ret + written, (size_t) (length - written));
+      if (n <= 0) {
+        fprintf(stderr, "Failed to write \"%s\"\n", emit_json);
+        close(fd);
+        free(ret);
+        jbig2_destroy(ctx);
+        return 1;
+      }
+      written += n;
+    }
+    close(fd);
+    free(ret);
+  }
 
+  jbig2_destroy(ctx);
+  return 0;
+
+}

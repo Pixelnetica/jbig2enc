@@ -22,14 +22,13 @@
 #include <stdio.h>
 #include <string.h>
 
-#ifdef _MSC_VER
+#if defined(_WIN32) && (defined(_MSC_VER) || defined(__MINGW32__))
 #define _USE_MATH_DEFINES
-#include <math.h>
 #endif
+#include <cmath>
 
 #include <leptonica/allheaders.h>
 
-#include <math.h>
 #if defined(sun)
 #include <sys/types.h>
 #else
@@ -40,6 +39,12 @@
 #define u32 uint32_t
 #define u16 uint16_t
 #define u8  uint8_t
+
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846f
+// TODO(C++20): use std::numbers::pi_v<float>
+#endif
 
 bool
 jbig2enc_are_equivalent(PIX *const first_template, PIX *const second_template) {
@@ -200,7 +205,7 @@ jbig2enc_are_equivalent(PIX *const first_template, PIX *const second_template) {
           horizontal_sum += horizontal_parsed_pix_counts[i+x][j+y];
         }
       }
-      if (horizontal_sum > hline_thresh) {
+      if (horizontal_sum >= hline_thresh) {
         return 0;
       }
     }
@@ -215,7 +220,7 @@ jbig2enc_are_equivalent(PIX *const first_template, PIX *const second_template) {
         vertical_sum += vertical_parsed_pix_counts[i+x][j+y];
         }
       }
-      if (vertical_sum > vline_thresh) {
+      if (vertical_sum >= vline_thresh) {
         return 0;
       }
     }
@@ -236,7 +241,7 @@ jbig2enc_are_equivalent(PIX *const first_template, PIX *const second_template) {
           }
         }
       }
-      if ((left_cross > hline_thresh) || (right_cross > hline_thresh)) {
+      if ((left_cross >= hline_thresh) || (right_cross >= hline_thresh)) {
         return 0;
       }
     }
@@ -253,7 +258,7 @@ jbig2enc_are_equivalent(PIX *const first_template, PIX *const second_template) {
           sum += parsed_pix_counts[i+x][j+y];
         }
       }
-      if (sum > point_thresh) {
+      if (sum >= point_thresh) {
         return 0;
       }
     }
